@@ -6,11 +6,17 @@ export default function MoveOutDocument({ termination, signedBy }) {
   const t = termination
   const apartment = t.apartment ?? {}
 
+  // ริบเงินประกันแล้ว ค่าเสียหายไม่หักจากเงินประกัน → ย้ายไปกลุ่มชำระแยก
+  const isDamageChargedSeparately = (t.damageChargedSeparatelyCents ?? 0) > 0
+  const damageRows = t.items
+    .filter((i) => i.itemType === 'service')
+    .map((item) => ({ label: item.description, amount: Math.abs(item.amountCents) }))
+
   // กลุ่ม 1 — เงินประกันหักค่าเสียหาย · แสดงทุกแถวแม้เป็น 0
   const depositRows = [{ label: 'เงินประกันที่รับไว้', amount: t.depositSnapshotCents }]
 
-  for (const item of t.items.filter((i) => i.itemType === 'service')) {
-    depositRows.push({ label: item.description, amount: -Math.abs(item.amountCents) })
+  if (!isDamageChargedSeparately) {
+    for (const row of damageRows) depositRows.push({ label: row.label, amount: -row.amount })
   }
 
   depositRows.push({
@@ -35,9 +41,12 @@ export default function MoveOutDocument({ termination, signedBy }) {
   })
 
   // กลุ่ม 2 — ชำระแยก ไม่แตะเงินประกัน ('meter' = ใบเก่าที่กรอกยอดเอง)
-  const chargeRows = t.items
-    .filter((i) => ['meter', 'water', 'electricity'].includes(i.itemType))
-    .map((item) => ({ label: item.description, amount: Math.abs(item.amountCents) }))
+  const chargeRows = [
+    ...(isDamageChargedSeparately ? damageRows : []),
+    ...t.items
+      .filter((i) => ['meter', 'water', 'electricity'].includes(i.itemType))
+      .map((item) => ({ label: item.description, amount: Math.abs(item.amountCents) }))
+  ]
 
   // กลุ่ม 3 — หอต้องคืน แม้เงินประกันถูกริบ
   const returnRows = t.items
