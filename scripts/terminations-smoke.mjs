@@ -465,7 +465,7 @@ check('ส่วนลด/คืนเงินกรอกเป็นบวก
   assert(sheet.netRefundCents === 520000, `สุทธิได้ ${sheet.netRefundCents}`)
 })
 
-check('ริบเงินประกันแล้ว ค่าเสียหายต้องหักจากเงินที่ริบ ไม่ใช่เรียกเก็บเพิ่ม', () => {
+check('ริบเงินประกันแล้ว ริบทั้งก้อน · ค่าเสียหายเรียกเก็บเต็มจำนวนแยกต่างหาก', () => {
   const forfeited = makeContract({ startDate: '2026-03-01', termMonths: 12 })
   terminations.setMoveOutNotice(db, forfeited.contract.contractId, '2026-05-01')
   const sheet = terminations.getTerminationSheet(db, forfeited.contract.contractId, {
@@ -478,10 +478,46 @@ check('ริบเงินประกันแล้ว ค่าเสีย
 
   assert(sheet.isDepositRefundable === false, 'ออกก่อนครบ 12 เดือน ต้องริบ')
   assert(sheet.damageTotalCents === 80000, `ค่าเสียหายได้ ${sheet.damageTotalCents}`)
-  assert(sheet.depositAfterDamageCents === 420000, `คงเหลือได้ ${sheet.depositAfterDamageCents}`)
-  assert(sheet.forfeitedCents === 420000, `ริบได้ ${sheet.forfeitedCents}`)
+  assert(sheet.forfeitedCents === 500000, `ริบได้ ${sheet.forfeitedCents} — ต้องริบทั้งก้อน`)
+  assert(sheet.depositRefundCents === 0, `คืนได้ ${sheet.depositRefundCents}`)
   assert(sheet.excessDamageCents === 0, `ส่วนเกินได้ ${sheet.excessDamageCents}`)
-  assert(sheet.netRefundCents === 0, `สุทธิได้ ${sheet.netRefundCents} — ไม่ควรมีใครจ่ายใคร`)
+  assert(
+    sheet.damageChargedSeparatelyCents === 80000,
+    `ค่าเสียหายที่เก็บแยกได้ ${sheet.damageChargedSeparatelyCents}`
+  )
+  assert(sheet.tenantOwesCents === 80000, `ผู้เช่าต้องจ่าย ${sheet.tenantOwesCents}`)
+  assert(sheet.netRefundCents === -80000, `สุทธิได้ ${sheet.netRefundCents}`)
+})
+
+check('ริบเงินประกัน + ค่าทำความสะอาด + ค่าน้ำ-ค่าไฟ → ผู้เช่าจ่ายทั้งสองอย่าง (เคสจากหน้างาน)', () => {
+  const early = makeContract({ startDate: '2026-03-01', termMonths: 12 })
+  const result = terminations.completeTermination(db, early.contract.contractId, {
+    moveOutDate: '2026-06-01',
+    adjustments: [
+      { itemType: 'service', description: 'ค่าทำความสะอาด', amount: '600' },
+      { itemType: 'meter', description: 'ค่าน้ำ-ค่าไฟงวดสุดท้าย', amount: '164' }
+    ],
+    createdBy: staff.user_id
+  })
+
+  assert(result.forfeitedCents === 500000, `ริบได้ ${result.forfeitedCents}`)
+  assert(result.tenantOwesCents === 76400, `ผู้เช่าต้องจ่าย ${result.tenantOwesCents}`)
+  assert(result.netRefundCents === -76400, `สุทธิได้ ${result.netRefundCents}`)
+  assert(result.shortfallReceipt?.amountCents === 76400, 'ใบเสร็จส่วนต่างต้องเป็น 764')
+  assert(result.hasNetRefundMismatch === false, 'ใบที่เพิ่งทำต้องไม่ติดธง')
+})
+
+check('คืนเงินประกัน: ค่าเสียหายยังหักจากเงินประกันเหมือนเดิม', () => {
+  const ontime = makeContract({ startDate: '2026-01-01', termMonths: 6 })
+  terminations.setMoveOutNotice(db, ontime.contract.contractId, '2026-06-10')
+  const sheet = terminations.getTerminationSheet(db, ontime.contract.contractId, {
+    moveOutDate: '2026-07-01',
+    adjustments: [{ itemType: 'service', description: 'ค่าทำความสะอาด', amount: '600' }]
+  })
+  assert(sheet.isDepositRefundable === true, 'อยู่ครบ แจ้งทัน ต้องคืน')
+  assert(sheet.damageChargedSeparatelyCents === 0, 'กรณีคืนไม่มีค่าเสียหายเก็บแยก')
+  assert(sheet.depositRefundCents === 440000, `คืนได้ ${sheet.depositRefundCents}`)
+  assert(sheet.netRefundCents === 440000, `สุทธิได้ ${sheet.netRefundCents}`)
 })
 
 check('ค่าเสียหายเกินเงินประกัน ส่วนเกินคือเงินที่ผู้เช่าต้องจ่ายเพิ่ม', () => {
@@ -998,21 +1034,46 @@ check('ยอดที่บันทึกไม่ตรงกับสูต�
   })
 
   const fresh = terminations.getTerminationByContract(db, made.contract.contractId)
-  assert(fresh.netRefundCents === -38000, `สูตรปัจจุบันต้องได้ -38000 (ได้ ${fresh.netRefundCents})`)
+  assert(fresh.netRefundCents === -88000, `สูตรปัจจุบันต้องได้ -88000 (ได้ ${fresh.netRefundCents})`)
   assert(fresh.hasNetRefundMismatch === false, 'ใบที่เพิ่งทำต้องไม่ติดธง')
 
+  // ยอดที่ไม่ตรงกับสูตรใดเลย
   db.prepare('UPDATE contract_terminations SET net_refund_amount_cents = ? WHERE contract_id = ?')
-    .run(-88000, made.contract.contractId)
+    .run(-99000, made.contract.contractId)
 
   const stale = terminations.getTerminationByContract(db, made.contract.contractId)
   assert(stale.hasNetRefundMismatch === true, 'ต้องติดธง')
-  assert(stale.netRefundCents === -88000, `ยอดที่บันทึกต้องชนะ (ได้ ${stale.netRefundCents})`)
+  assert(stale.netRefundCents === -99000, `ยอดที่บันทึกต้องชนะ (ได้ ${stale.netRefundCents})`)
   assert(
-    stale.recomputedNetRefundCents === -38000,
+    stale.recomputedNetRefundCents === -88000,
     `ยอดตามสูตรปัจจุบันได้ ${stale.recomputedNetRefundCents}`
   )
-  assert(stale.tenantOwesCents === 38000, `รายการแจกแจงยังคิดตามสูตรปัจจุบัน (${stale.tenantOwesCents})`)
-  assert(stale.unpaidBalanceCents === 88000, `ยอดค้างได้ ${stale.unpaidBalanceCents}`)
+  assert(stale.tenantOwesCents === 88000, `รายการแจกแจงยังคิดตามสูตรปัจจุบัน (${stale.tenantOwesCents})`)
+  assert(stale.unpaidBalanceCents === 99000, `ยอดค้างได้ ${stale.unpaidBalanceCents}`)
+})
+
+check('ใบเก่าที่ริบ + มีค่าเสียหาย (สูตรก่อน 2026-11-30) ต้องไม่ติดธง และแจกแจงตามสูตรเดิม', () => {
+  const old = makeContract({ startDate: '2026-02-01', termMonths: 12 })
+  terminations.completeTermination(db, old.contract.contractId, {
+    moveOutDate: '2026-05-01',
+    adjustments: [
+      { itemType: 'service', description: 'ค่าทาสี', amount: '500' },
+      { itemType: 'meter', description: 'ค่าน้ำ-ไฟ', amount: '380' }
+    ],
+    collectShortfall: false,
+    createdBy: staff.user_id
+  })
+  // จำลองใบที่บันทึกด้วยสูตรเดิม: ค่าเสียหายหักจากเงินที่ริบ ผู้เช่าจ่ายแค่ค่าน้ำ-ไฟ
+  db.prepare('UPDATE contract_terminations SET net_refund_amount_cents = ? WHERE contract_id = ?')
+    .run(-38000, old.contract.contractId)
+
+  const saved = terminations.getTerminationByContract(db, old.contract.contractId)
+  assert(saved.hasNetRefundMismatch === false, 'ใบเก่าที่ตรงสูตรเดิมต้องไม่ติดธง')
+  assert(saved.netRefundCents === -38000, `ยอดที่บันทึกได้ ${saved.netRefundCents}`)
+  assert(saved.tenantOwesCents === 38000, `แจกแจงตามสูตรเดิม (${saved.tenantOwesCents})`)
+  assert(saved.forfeitedCents === 450000, `ริบตามสูตรเดิมได้ ${saved.forfeitedCents}`)
+  assert(saved.damageChargedSeparatelyCents === 0, 'สูตรเดิมไม่มีค่าเสียหายเก็บแยก')
+  assert(saved.unpaidBalanceCents === 38000, `ยอดค้างได้ ${saved.unpaidBalanceCents}`)
 })
 
 check('ธงขึ้นถึงตารางประวัติด้วย ไม่ใช่เห็นเฉพาะตอนเปิดใบ', () => {
@@ -1021,7 +1082,7 @@ check('ธงขึ้นถึงตารางประวัติด้ว�
   assert(report.mismatchCount === flagged.length, `นับได้ ${report.mismatchCount}`)
   assert(report.mismatchCount === 1, `ต้องมีใบเดียวที่ไม่ตรง (ได้ ${report.mismatchCount})`)
   assert(
-    flagged[0].recomputedNetRefundCents === -38000,
+    flagged[0].recomputedNetRefundCents === -88000,
     `ตารางต้องบอกยอดตามสูตรปัจจุบันด้วย (ได้ ${flagged[0].recomputedNetRefundCents})`
   )
 

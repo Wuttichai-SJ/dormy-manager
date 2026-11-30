@@ -398,8 +398,16 @@ function describeFinalMeter(row, vatRate) {
   return parts.join(' · ')
 }
 
-// สูตร: ค่าเสียหายหักจากเงินประกัน · ค่ามิเตอร์เก็บแยก · ส่วนลด/คืนเงินคืนเสมอ · ริบ = ส่วนที่เหลือหลังหักค่าเสียหาย
-export function summariseMoney({ depositReceivedCents, items, isRefundable }) {
+// สูตร: ค่ามิเตอร์เก็บแยก · ส่วนลด/คืนเงินคืนเสมอ
+//   คืนเงินประกัน → ค่าเสียหายหักจากเงินประกัน ส่วนที่เกินผู้เช่าจ่ายเพิ่ม
+//   ริบเงินประกัน → ริบทั้งก้อนเป็นค่าปรับ · ค่าเสียหายเก็บเต็มจำนวนแยกต่างหาก (เจ้าของหอสั่ง 2026-11-30)
+// forfeitCoversDamage = สูตรรุ่นก่อน 2026-11-30 (ริบ = ส่วนที่เหลือหลังหักค่าเสียหาย) ใช้แสดงใบเก่าเท่านั้น
+export function summariseMoney({
+  depositReceivedCents,
+  items,
+  isRefundable,
+  forfeitCoversDamage = false
+}) {
   const sumOf = (type) =>
     items.filter((i) => i.itemType === type).reduce((sum, i) => sum + Math.abs(i.amountCents), 0)
 
@@ -407,15 +415,19 @@ export function summariseMoney({ depositReceivedCents, items, isRefundable }) {
   const meterTotalCents = METER_ITEM_TYPES.reduce((sum, type) => sum + sumOf(type), 0)
   const refundItemsTotalCents = sumOf('discount_refund')
 
+  const isDamageFromDeposit = isRefundable || forfeitCoversDamage
+  const damageChargedSeparatelyCents = isDamageFromDeposit ? 0 : damageTotalCents
+
   // depositBalanceCents ติดลบได้ (แสดงผล) · depositAfterDamageCents ไม่ต่ำกว่า 0
-  const depositBalanceCents = depositReceivedCents - damageTotalCents
+  const depositBalanceCents =
+    depositReceivedCents - (isDamageFromDeposit ? damageTotalCents : 0)
   const depositAfterDamageCents = Math.max(0, depositBalanceCents)
   const excessDamageCents = Math.max(0, -depositBalanceCents)
 
   const forfeitedCents = isRefundable ? 0 : depositAfterDamageCents
   const depositRefundCents = isRefundable ? depositAfterDamageCents : 0
 
-  const tenantOwesCents = excessDamageCents + meterTotalCents
+  const tenantOwesCents = excessDamageCents + damageChargedSeparatelyCents + meterTotalCents
   const buildingReturnsCents = depositRefundCents + refundItemsTotalCents
 
   return {
@@ -427,6 +439,8 @@ export function summariseMoney({ depositReceivedCents, items, isRefundable }) {
     refundItemsTotalCents,
     depositAfterDamageCents,
     excessDamageCents,
+    // > 0 = ริบเงินประกันแล้ว ค่าเสียหายไม่ได้หักจากเงินประกัน
+    damageChargedSeparatelyCents,
     forfeitedCents,
     depositRefundCents,
     tenantOwesCents,
@@ -435,6 +449,21 @@ export function summariseMoney({ depositReceivedCents, items, isRefundable }) {
     // บวก = หอคืนให้ผู้เช่า · ลบ = ผู้เช่าจ่ายเพิ่ม
     netRefundCents: buildingReturnsCents - tenantOwesCents
   }
+}
+
+// ใบที่บันทึกแล้ว: ถ้ายอดที่บันทึกตรงกับสูตรรุ่นก่อน ให้แจกแจงตามสูตรนั้น
+// ใบเก่าจะได้ไม่ติดธง "ยอดไม่ตรง" และพิมพ์ซ้ำได้ตัวเลขเดิม
+function summariseSavedMoney({ depositReceivedCents, items, isRefundable, savedNetRefundCents }) {
+  const current = summariseMoney({ depositReceivedCents, items, isRefundable })
+  if (current.netRefundCents === savedNetRefundCents) return current
+
+  const previous = summariseMoney({
+    depositReceivedCents,
+    items,
+    isRefundable,
+    forfeitCoversDamage: true
+  })
+  return previous.netRefundCents === savedNetRefundCents ? previous : current
 }
 
 function normalizeAdjustments(adjustments) {
@@ -699,10 +728,11 @@ export function getTerminationByContract(db, contractId) {
   const netRefundCents = row.net_refund_amount_cents
   const unpaidBalanceCents = shortfallOutstanding(netRefundCents, collectedCents)
 
-  const money = summariseMoney({
+  const money = summariseSavedMoney({
     depositReceivedCents: row.deposit_snapshot_cents,
     items,
-    isRefundable: row.is_deposit_refundable === 1
+    isRefundable: row.is_deposit_refundable === 1,
+    savedNetRefundCents: row.net_refund_amount_cents
   })
 
   // ใบเก่าที่คำนวณด้วยสูตรคนละรุ่นต้องมีธงบอก
@@ -825,10 +855,11 @@ export function listTerminations(db, apartmentId, { search, dateFrom, dateTo } =
   }
 
   const terminations = rows.map((row) => {
-    const money = summariseMoney({
+    const money = summariseSavedMoney({
       depositReceivedCents: row.deposit_snapshot_cents,
       items: itemsByTermination.get(row.termination_id) ?? [],
-      isRefundable: row.is_deposit_refundable === 1
+      isRefundable: row.is_deposit_refundable === 1,
+      savedNetRefundCents: row.net_refund_amount_cents
     })
 
     return {
